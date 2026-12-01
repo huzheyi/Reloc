@@ -1,0 +1,87 @@
+name: Build Reloc IPA without MFi credentials
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reloc-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Verify no bundled MFi material
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          files = subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0')
+          forbidden = {'.p7b', '.pk8', '.p12', '.pfx', '.pem', '.key', '.mobileprovision', '.rppairing'}
+          assert not any(Path(p).suffix.lower() in forbidden for p in files if p)
+          assert all(p.name == '.gitkeep' for p in Path('Reloc/Resources/MFi').iterdir())
+          print('Verified: source contains no MFi credentials or pairing material')
+          PY
+
+      - name: Build arm64 iPhone app
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild -version
+          xcodebuild -project Reloc.xcodeproj -target Reloc \
+            -configuration Release -sdk iphoneos \
+            SYMROOT="$RUNNER_TEMP/reloc-products" OBJROOT="$RUNNER_TEMP/reloc-intermediates" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            build > build/build.log 2>&1
+
+      - name: Package credential-free IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/reloc-products/Release-iphoneos/Reloc.app"
+          test -d "$app"
+          xcrun lipo "$app/Reloc" -verify_arch arm64
+          python3 - "$app" <<'PY'
+          import sys, plistlib
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          info=plistlib.loads((root/'Info.plist').read_bytes())
+          assert info['CFBundleSupportedPlatforms']==['iPhoneOS']
+          assert not list(root.rglob('*.p7b')) and not list(root.rglob('*.pk8'))
+          print('Verified: device build with no MFi assets')
+          PY
+          mkdir -p build/Payload
+          ditto "$app" build/Payload/Reloc.app
+          codesign --force --sign - --timestamp=none build/Payload/Reloc.app
+          codesign --verify --deep --strict build/Payload/Reloc.app
+          ditto -c -k --norsrc --keepParent build/Payload build/Reloc-no-MFi-SideStore.ipa
+          unzip -t build/Reloc-no-MFi-SideStore.ipa > /dev/null
+
+      - name: Upload credential-free IPA only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: build/Reloc-no-MFi-SideStore.ipa
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: build-log
+          path: build/build.log
+          retention-days: 1
+          if-no-files-found: ignore
